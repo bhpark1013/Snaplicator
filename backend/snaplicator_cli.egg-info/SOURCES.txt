@@ -17,9 +17,15 @@ tests/test_capacity.py
 tests/test_capture_multi_install.py
 tests/test_capture_scope.py
 tests/test_clone_progress.py
+tests/test_clone_retention.py
+tests/test_concurrent_clone_names_ports.py
 tests/test_ddl_apply_e2e.py
 tests/test_ddl_capture.py
 tests/test_ddl_catchup.py
 tests/test_ddl_replay.py
+tests/test_delete_subvolume.py
+tests/test_divergence.py
+tests/test_fdw_drift_transient.py
+tests/test_port_check.py
 tests/test_publication_ownership.py
 tests/test_schema_drift.py

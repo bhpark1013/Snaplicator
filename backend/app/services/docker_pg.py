@@ -387,6 +387,10 @@ def _launch_clone_container(
         # json-file logs never rotate by default; the main replica's reached
         # 1.3G and `docker logs --tail` on it timed out.
         "--log-opt", "max-size=50m", "--log-opt", "max-file=3",
+        # Docker's 64MB /dev/shm default is too small for parallel VACUUM and
+        # parallel hash (dynamic shared memory): "could not resize shared
+        # memory segment ... No space left on device".
+        "--shm-size", os.environ.get("CLONE_SHM_SIZE", "512m"),
         "--network", opts.network_name,
         "-p", f"{host_port}:5432",
         *labels,

@@ -138,6 +138,7 @@ echo "Starting container ${CONTAINER_NAME} on network ${NETWORK_NAME}, port ${SE
 docker run -d \
   --name "${CONTAINER_NAME}" \
   --restart unless-stopped \
+  --shm-size "${CLONE_SHM_SIZE:-512m}" \
   --network "${NETWORK_NAME}" \
   -p "${SELECTED_HOST_PORT}:5432" \
   -e POSTGRES_USER="${POSTGRES_USER}" \
