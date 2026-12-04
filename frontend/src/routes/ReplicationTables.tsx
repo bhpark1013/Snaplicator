@@ -743,6 +743,24 @@ function SubChoice({
     )
 }
 
+/** pgoutput slots on the primary other than ours — who a takeover could cut off.
+ *
+ * Slots do not record which publication their reader names, so these are the
+ * readers that could not be ruled out, not ones known to use this publication. */
+function OtherReaders({ names }: { names: string[] }) {
+    if (!names.length) return null
+    return (
+        <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[12px] text-muted-foreground">
+            <span>Other readers on the primary:</span>
+            {names.map((n) => (
+                <Badge key={n} variant="warning" className="font-mono text-[11px]">
+                    {n}
+                </Badge>
+            ))}
+        </div>
+    )
+}
+
 /** Which publication this replica speaks for — asked once, before anything is narrowed.
  *
  * The primary may already carry publications that have nothing to do with this
@@ -757,11 +775,13 @@ function PublicationChooser({
     base,
     rows,
     suggested,
+    others,
     onChosen,
 }: {
     base: string
     rows: PubRow[]
     suggested: string | null
+    others: string[]
     onChosen: () => void
 }) {
     const [branch, setBranch] = useState<PubBranch>(rows.length ? 'existing' : 'new')
@@ -862,6 +882,7 @@ function PublicationChooser({
                                 desc="This install may change what it covers — including for any other replica using it."
                             />
                         </div>
+                        {takeOver && <OtherReaders names={others} />}
                     </ChoiceCard>
                 )}
                 <ChoiceCard
@@ -949,14 +970,15 @@ export function ReplicationTables() {
     // and confirming, and the two deserve different words.
     const [selection, setSelection] = useState<{ exists: boolean; all_tables: boolean; count: number; available: number } | null>(null)
 
-    const [pubs, setPubs] = useState<{ chosen: boolean; ours: boolean; proposed: string | null; suggested: string | null; publications: PubRow[] } | null>(null)
+    const [pubs, setPubs] = useState<{ chosen: boolean; ours: boolean; proposed: string | null; suggested: string | null; other_readers?: string[]; publications: PubRow[] } | null>(null)
     // "Use one as it stands" is a promise never to rewrite that publication,
     // and the server keeps it: every edit comes back 409. So the page must
     // stop offering edits — and must offer a way to change the answer, since
     // the question is otherwise asked exactly once and never again.
     const readOnlyPub = !!pubs?.chosen && !pubs.ours
     const lockedReason = readOnlyPub
-        ? `${info?.publication_name || 'This publication'} is used as it stands — this install never rewrites it. Take it over, or create a new one, to choose what is replicated.`
+        ? `${info?.publication_name || 'This publication'} is used as it stands — this install never rewrites it. Take it over, or create a new one, to choose what is replicated.` +
+          (pubs?.other_readers?.length ? ` Other readers: ${pubs.other_readers.join(', ')}.` : '')
         : undefined
     const [reopenChooser, setReopenChooser] = useState(false)
     // null until known, so the question never flashes on a settled install.
@@ -1361,6 +1383,7 @@ export function ReplicationTables() {
                     base={base}
                     rows={pubs.publications}
                     suggested={pubs.suggested ?? pubs.proposed}
+                    others={pubs.other_readers ?? []}
                     onChosen={() => {
                         setReopenChooser(false)
                         loadPublications()
@@ -1407,6 +1430,7 @@ export function ReplicationTables() {
                             or create a new one.
                         </p>
                     )}
+                    {readOnlyPub && <OtherReaders names={pubs.other_readers ?? []} />}
                 </div>
             )}
 
