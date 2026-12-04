@@ -21,7 +21,7 @@ import re
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from .replication import _run_publisher_sql
+from .replication import _quote_literal, _run_publisher_sql, _run_subscriber_sql
 
 # PostgreSQL would accept far more once quoted, but a publication this install
 # creates is one it also has to name in generated SQL and show in a URL. The
@@ -61,10 +61,70 @@ def save(name: str, ours: bool) -> Dict:
     return load()
 
 
-def active(default: Optional[str]) -> Optional[str]:
-    """The publication in force: what was chosen, else what the install proposed."""
+def _subscriber_from_settings() -> Optional[Dict]:
+    from ..core.config import settings
+
+    if not (settings.container_name and settings.postgres_user
+            and settings.postgres_db and settings.subscription_name):
+        return None
+    return {
+        "container": settings.container_name,
+        "user": settings.postgres_user,
+        "password": settings.postgres_password,
+        "db": settings.postgres_db,
+        "subscription": settings.subscription_name,
+    }
+
+
+_FROM_SETTINGS = object()
+
+
+def subscription(subscriber=_FROM_SETTINGS) -> Optional[Dict]:
+    """What our own subscription reads: {'publications': [...], 'slot': str|None}.
+
+    The one fact about publications this install does not have to guess at.
+    PUBLICATION_NAME is what an installer proposed; the subscription is what
+    the replica is actually being fed from. None when there is no subscription
+    yet, or it cannot be asked — callers treat that as knowing nothing.
+    """
+    if subscriber is _FROM_SETTINGS:
+        subscriber = _subscriber_from_settings()
+    if not subscriber or not subscriber.get("subscription"):
+        return None
+    try:
+        out = _run_subscriber_sql(
+            subscriber["container"], subscriber["user"], subscriber.get("password"),
+            subscriber["db"],
+            "SELECT array_to_string(subpublications, ' '), coalesce(subslotname, '') "
+            "FROM pg_subscription "
+            f"WHERE subname = {_quote_literal(subscriber['subscription'])};",
+        )
+    except Exception:
+        return None
+    line = out.strip().splitlines()[0] if out.strip() else ""
+    if not line:
+        return None
+    pubs, _, slot = line.rpartition(",")
+    return {"publications": pubs.split(), "slot": slot or None}
+
+
+def active(default: Optional[str], subscriber=_FROM_SETTINGS) -> Optional[str]:
+    """The publication in force: what was chosen, else what our subscription reads.
+
+    The proposal from the environment is only the last resort — before the
+    first copy there is no subscription to ask. Once there is one, it is the
+    better answer: a subscription reading a different publication than the
+    one this screen edits would make every edit a change to nothing.
+    """
     chosen = load()
-    return chosen["name"] if chosen["chosen"] else (default or None)
+    if chosen["chosen"]:
+        return chosen["name"]
+    sub = subscription(subscriber)
+    if sub and sub["publications"]:
+        if default in sub["publications"]:
+            return default
+        return sub["publications"][0]
+    return default or None
 
 
 def may_rewrite(name: str) -> bool:
@@ -79,6 +139,71 @@ def may_rewrite(name: str) -> bool:
     if not chosen["chosen"] or chosen["name"] != name:
         return False
     return bool(chosen["ours"])
+
+
+def _pgoutput_slots(publisher_connstr: str) -> List[str]:
+    """Logical slots on the primary that could be reading a publication here.
+
+    Only pgoutput reads publications, so physical slots (standbys) and other
+    decoding plugins (wal2json, test_decoding) cannot be hurt by a rewrite.
+    Publications are per database, so a slot on another database cannot be
+    reading this one either. What a slot cannot say is *which* publication
+    its reader names — that lives in the reader's own START_REPLICATION — so
+    any other slot left standing is a reader we cannot rule out.
+    """
+    out = _run_publisher_sql(
+        publisher_connstr,
+        "SELECT slot_name FROM pg_replication_slots "
+        "WHERE slot_type = 'logical' AND plugin = 'pgoutput' "
+        "AND database = current_database() ORDER BY slot_name;",
+    )
+    return [l.strip() for l in out.splitlines() if l.strip()]
+
+
+def settle(publisher_connstr: str, name: str, subscriber=_FROM_SETTINGS) -> Dict:
+    """Whether `name` is ours, deciding it without a person when that is provable.
+
+    Ownership used to be recorded only when this install created the
+    publication or someone pressed "take it over", so a publication from
+    before that record existed was refused forever, though nothing else on
+    the primary could be reading it. Provable here means: our subscription
+    reads `name`, and the only pgoutput slot on the primary is our
+    subscription's. Then the people a rewrite could cut off are us, and the
+    decision is written down as if someone had made it.
+
+    A recorded "use it as it stands" is never overturned — that is a person
+    having said no. Anything that cannot be asked counts as not ours: the
+    cost of a wrong yes is someone else's replica.
+
+    Returns {'ours': bool, 'adopted': bool, 'others': [slot names]} — `others`
+    is what to show when the answer is no, so the refusal names who else may
+    be reading instead of only asserting that someone might be.
+    """
+    chosen = load()
+    if chosen["chosen"] and chosen["name"] == name and chosen["ours"]:
+        return {"ours": True, "adopted": False, "others": []}
+
+    sub = subscription(subscriber)
+    slots: Optional[List[str]] = None
+    try:
+        slots = _pgoutput_slots(publisher_connstr)
+    except Exception:
+        pass
+    our_slot = sub["slot"] if sub else None
+    others = [s for s in (slots or []) if s != our_slot]
+    refused = {"ours": False, "adopted": False, "others": others}
+
+    if chosen["chosen"]:
+        return refused
+    if not sub or name not in sub["publications"] or not our_slot:
+        return refused
+    # Our slot has to be there too, not merely nothing else: a subscription
+    # can name a publication of the same name on a different server, and its
+    # slot is the evidence that it is this primary it reads.
+    if slots != [our_slot]:
+        return refused
+    save(name, ours=True)
+    return {"ours": True, "adopted": True, "others": []}
 
 
 def list_existing(publisher_connstr: str, include_internal: bool = False) -> List[Dict]:
