@@ -313,3 +313,225 @@ class TestSuggestedName:
             assert name in publications()
         finally:
             psql(f"DROP PUBLICATION IF EXISTS {name};")
+
+
+class TestAutoAdopt:
+    """Deciding ownership without a person, only where it is provable.
+
+    A publication from before ownership was recorded used to be refused until
+    someone pressed "take it over" — though our own subscription was the only
+    thing reading it. The proof is two facts the servers already hold: our
+    subscription reads it, and no other pgoutput slot on the primary could be.
+
+    The subscription here is a real one on the test server, created without
+    connecting so it never streams. pg_subscription is cluster-wide, so the
+    same container stands in for the subscriber.
+    """
+
+    SUB = "test_auto_adopt_sub"
+    OUR_SLOT = "test_our_slot"
+
+    @pytest.fixture()
+    def subscriber(self, pg_container):
+        from conftest import PG_PASSWORD, PG_USER
+
+        return {"container": pg_container, "user": PG_USER, "password": PG_PASSWORD,
+                "db": PG_DB, "subscription": self.SUB}
+
+    @pytest.fixture()
+    def subscribed_to(self, pg_container):
+        """Create our subscription reading `pubs`, with our slot on the primary."""
+        made = []
+
+        def make(*pubs: str):
+            psql(f"CREATE SUBSCRIPTION {self.SUB} CONNECTION 'dbname=nowhere' "
+                 f"PUBLICATION {', '.join(pubs)} WITH (connect = false, enabled = false, "
+                 f"create_slot = false, slot_name = '{self.OUR_SLOT}');")
+            made.append(self.SUB)
+            slot(self.OUR_SLOT)
+
+        yield make
+        if made:
+            psql(f"ALTER SUBSCRIPTION {self.SUB} SET (slot_name = NONE);")
+            psql(f"DROP SUBSCRIPTION {self.SUB};")
+        psql("SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots "
+             "WHERE slot_name LIKE 'test\\_%';")
+
+    def test_only_our_slot_adopts(self, conn, subscriber, subscribed_to):
+        from app.services import publication as publication_svc
+        from app.services.selection import apply_selection
+
+        subscribed_to(PUBLICATION)
+        assert publication_svc.may_rewrite(PUBLICATION) is False, "nothing recorded yet"
+
+        owned = publication_svc.settle(conn, PUBLICATION, subscriber)
+        assert owned == {"ours": True, "adopted": True, "others": []}
+        assert publication_svc.load() == {"name": PUBLICATION, "ours": True, "chosen": True}
+        assert publication_svc.may_rewrite(PUBLICATION) is True
+
+        # And the apply that used to 409 now goes through.
+        apply_selection(conn, PUBLICATION, [], auto_schemas=[], subscriber=subscriber)
+
+    def test_another_pgoutput_slot_refuses_and_is_named(self, conn, subscriber, subscribed_to):
+        """A CDC stream alongside us, on a publication not under our naming.
+        Slots do not record which publication their reader names, so it
+        cannot be ruled out."""
+        from app.services import publication as publication_svc
+        from app.services.selection import apply_selection
+
+        psql("CREATE PUBLICATION named_by_hand;")
+        try:
+            subscribed_to("named_by_hand")
+            slot("test_datastream")
+
+            owned = publication_svc.settle(conn, "named_by_hand", subscriber)
+            assert owned == {"ours": False, "adopted": False, "others": ["test_datastream"]}
+            assert publication_svc.load()["chosen"] is False, "no decision recorded"
+
+            with pytest.raises(PermissionError, match="test_datastream"):
+                apply_selection(conn, "named_by_hand", [], auto_schemas=[],
+                                subscriber=subscriber)
+        finally:
+            psql("DROP PUBLICATION IF EXISTS named_by_hand;")
+
+    @pytest.mark.parametrize("name", [PUBLICATION, f"{PUBLICATION}_v2", f"{PUBLICATION}_2"])
+    def test_our_naming_tolerates_a_foreign_reader(self, conn, subscriber, subscribed_to, name):
+        """Prod's shape: Datastream reads the primary too, but nothing foreign
+        names a publication called snaplicator_*."""
+        from app.services import publication as publication_svc
+
+        if name != PUBLICATION:
+            psql(f"CREATE PUBLICATION {name};")
+        try:
+            subscribed_to(name)
+            slot("test_datastream")
+
+            owned = publication_svc.settle(conn, name, subscriber)
+            assert owned == {"ours": True, "adopted": True, "others": []}
+            assert publication_svc.load() == {"name": name, "ours": True, "chosen": True}
+        finally:
+            if name != PUBLICATION:
+                psql(f"DROP PUBLICATION IF EXISTS {name};")
+
+    def test_our_naming_is_not_enough_without_our_subscription(
+        self, conn, subscriber, subscribed_to,
+    ):
+        """Prod also carries another install's snaplicator_publication_v2.
+        The name matches; what makes it not ours is that we do not read it."""
+        from app.services import publication as publication_svc
+
+        psql(f"CREATE PUBLICATION {PUBLICATION}_v2;")
+        try:
+            subscribed_to(PUBLICATION)
+            slot("test_datastream")
+
+            assert publication_svc.settle(conn, f"{PUBLICATION}_v2", subscriber)["ours"] is False
+            assert publication_svc.load()["chosen"] is False
+        finally:
+            psql(f"DROP PUBLICATION IF EXISTS {PUBLICATION}_v2;")
+
+    def test_our_naming_refuses_when_another_install_reads_the_primary(
+        self, conn, subscriber, subscribed_to,
+    ):
+        """Another Snaplicator install uses the same naming, so its slot is
+        a reader that could be on this very publication."""
+        from app.services import publication as publication_svc
+        from app.services.selection import apply_selection
+
+        subscribed_to(PUBLICATION)
+        slot("snaplicator_test_other_install")
+        slot("test_datastream")
+        try:
+            owned = publication_svc.settle(conn, PUBLICATION, subscriber)
+            assert owned["ours"] is False
+            assert "snaplicator_test_other_install" in owned["others"]
+            assert publication_svc.load()["chosen"] is False
+
+            with pytest.raises(PermissionError, match="snaplicator_test_other_install"):
+                apply_selection(conn, PUBLICATION, [], auto_schemas=[], subscriber=subscriber)
+        finally:
+            psql("SELECT pg_drop_replication_slot('snaplicator_test_other_install');")
+
+    def test_a_name_that_only_starts_like_ours_does_not_count(
+        self, conn, subscriber, subscribed_to,
+    ):
+        from app.services import publication as publication_svc
+
+        name = f"{PUBLICATION}_legacy"
+        psql(f"CREATE PUBLICATION {name};")
+        try:
+            subscribed_to(name)
+            slot("test_datastream")
+            assert publication_svc.settle(conn, name, subscriber)["ours"] is False
+        finally:
+            psql(f"DROP PUBLICATION IF EXISTS {name};")
+
+    def test_slots_that_cannot_read_a_publication_do_not_count(self, conn, subscriber, subscribed_to):
+        """A non-pgoutput decoder does not read publications at all."""
+        from app.services import publication as publication_svc
+
+        subscribed_to(PUBLICATION)
+        slot("test_decoder", plugin="test_decoding")
+
+        assert publication_svc.settle(conn, PUBLICATION, subscriber)["ours"] is True
+
+    def test_an_explicit_reuse_is_not_overridden(self, conn, subscriber, subscribed_to):
+        """"As it stands" is a person having said no."""
+        from app.services import publication as publication_svc
+
+        subscribed_to(PUBLICATION)
+        publication_svc.save(PUBLICATION, ours=False)
+
+        assert publication_svc.settle(conn, PUBLICATION, subscriber)["ours"] is False
+        assert publication_svc.load()["ours"] is False
+
+    def test_a_query_that_fails_refuses(self, conn, subscriber, subscribed_to, monkeypatch):
+        from app.services import publication as publication_svc
+
+        subscribed_to(PUBLICATION)
+
+        def denied(*_a, **_k):
+            raise RuntimeError("permission denied for view pg_replication_slots")
+
+        monkeypatch.setattr(publication_svc, "_run_publisher_sql", denied)
+        assert publication_svc.settle(conn, PUBLICATION, subscriber)["ours"] is False
+        monkeypatch.undo()
+        assert publication_svc.load()["chosen"] is False
+
+    def test_an_unreadable_subscriber_refuses(self, conn, subscriber, subscribed_to):
+        from app.services import publication as publication_svc
+
+        subscribed_to(PUBLICATION)
+        gone = dict(subscriber, container="no_such_container")
+        assert publication_svc.settle(conn, PUBLICATION, gone)["ours"] is False
+
+    def test_a_subscription_reading_another_publication_does_not_adopt(
+        self, conn, subscriber, subscribed_to,
+    ):
+        from app.services import publication as publication_svc
+
+        psql("CREATE PUBLICATION someone_elses;")
+        try:
+            subscribed_to("someone_elses")
+            assert publication_svc.settle(conn, PUBLICATION, subscriber)["ours"] is False
+            assert publication_svc.load()["chosen"] is False
+        finally:
+            psql("DROP PUBLICATION IF EXISTS someone_elses;")
+
+    def test_with_nothing_chosen_the_subscription_names_the_active_one(
+        self, conn, subscriber, subscribed_to,
+    ):
+        """Not the environment's guess: what the replica is actually fed from."""
+        from app.services import publication as publication_svc
+
+        psql("CREATE PUBLICATION what_we_read;")
+        try:
+            subscribed_to("what_we_read")
+            assert publication_svc.active(PUBLICATION, subscriber) == "what_we_read"
+            assert publication_svc.active(PUBLICATION, None) == PUBLICATION
+        finally:
+            psql("DROP PUBLICATION IF EXISTS what_we_read;")
+
+
+def slot(name: str, plugin: str = "pgoutput") -> None:
+    psql(f"SELECT pg_create_logical_replication_slot('{name}', '{plugin}');")

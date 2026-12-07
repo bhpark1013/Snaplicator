@@ -243,16 +243,23 @@ def apply_selection(
     # someone else until a person says otherwise. Narrowing it is a DROP, so
     # the cost of guessing wrong is not a misconfigured replica — it is another
     # team's replica losing its publication mid-stream.
-    if not publication.may_rewrite(publication_name):
+    #
+    # Unless it can be proven that nobody else could be reading it — see
+    # publication.settle, which records the answer when it is yes.
+    owned = publication.settle(publisher_connstr, publication_name, subscriber)
+    if not owned["ours"]:
         existing = _run_publisher_sql(
             publisher_connstr,
             f"SELECT 1 FROM pg_publication WHERE pubname = {_quote_literal(publication_name)};",
         ).strip()
         if existing:
+            others = owned["others"]
             raise PermissionError(
                 f"the publication {publication_name} already exists on the primary and "
                 "was not created here. Choose it explicitly to take it over, or create "
                 "a new one to narrow instead."
+                + (f" Other logical replication slots on the primary: {', '.join(others)}."
+                   if others else "")
             )
         # Ours from here: nothing had this name before this call.
         publication.save(publication_name, ours=True)

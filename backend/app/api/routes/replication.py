@@ -424,13 +424,21 @@ class PublicationChoice(BaseModel):
 def list_publications():
     """What the primary already carries, and which one this replica speaks for."""
     try:
-        chosen = publication_svc.load()
         connstr = _build_publisher_connstr()
+        active = _active_publication()
+        # Settled here as well as on apply, so the screen already says "this
+        # install's" for a publication that is provably ours, rather than
+        # offering a takeover nobody needs to make.
+        owned = publication_svc.settle(connstr, active) if active else None
+        chosen = publication_svc.load()
         return {
             "proposed": settings.publication_name,
-            "active": _active_publication(),
+            "active": active,
             "chosen": chosen["chosen"],
             "ours": chosen["ours"],
+            # pgoutput slots on the primary other than our subscription's:
+            # who else may be reading, named so a takeover is not a guess.
+            "other_readers": owned["others"] if owned else [],
             # What "create a new one" should start out saying. Answered here
             # because only the primary knows which names are already taken.
             "suggested": publication_svc.suggest_name(
