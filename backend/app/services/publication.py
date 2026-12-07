@@ -29,6 +29,13 @@ from .replication import _quote_literal, _run_publisher_sql, _run_subscriber_sql
 # needs.
 _NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$")
 
+# What this install calls the publications it makes: the default name, and
+# suggest_name's _v2, _v3 after it (a bare _2 too, for ones named by hand).
+# The name alone proves nothing — another install on the same primary uses
+# the same convention — so it only counts alongside our subscription reading
+# it (see settle).
+_OUR_NAMING_RE = re.compile(r"^snaplicator_publication(_v?\d+)?$")
+
 
 def _path() -> Path:
     d = Path.home() / ".snaplicator"
@@ -171,6 +178,10 @@ def settle(publisher_connstr: str, name: str, subscriber=_FROM_SETTINGS) -> Dict
     subscription's. Then the people a rewrite could cut off are us, and the
     decision is written down as if someone had made it.
 
+    Or, for a publication under this install's own naming, other readers are
+    tolerated as long as none of them is another Snaplicator install — a
+    foreign CDC stream does not read a publication called snaplicator_*.
+
     A recorded "use it as it stands" is never overturned — that is a person
     having said no. Anything that cannot be asked counts as not ours: the
     cost of a wrong yes is someone else's replica.
@@ -200,8 +211,18 @@ def settle(publisher_connstr: str, name: str, subscriber=_FROM_SETTINGS) -> Dict
     # Our slot has to be there too, not merely nothing else: a subscription
     # can name a publication of the same name on a different server, and its
     # slot is the evidence that it is this primary it reads.
-    if slots != [our_slot]:
+    if slots is None or our_slot not in slots:
         return refused
+    if slots != [our_slot]:
+        # Other readers, but perhaps none that could be reading this one. A
+        # publication under our own naming is one a foreign CDC tool has no
+        # reason to name, so on that path only another Snaplicator install
+        # is a reader to fear — and it is one: a second install on the same
+        # primary makes its publications under the same prefix.
+        if not _OUR_NAMING_RE.match(name):
+            return refused
+        if any(s.startswith("snaplicator") for s in others):
+            return refused
     save(name, ours=True)
     return {"ours": True, "adopted": True, "others": []}
 
