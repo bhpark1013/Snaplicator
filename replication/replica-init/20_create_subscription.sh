@@ -86,7 +86,10 @@ create_sql() {
 CREATE SUBSCRIPTION :subscription_name 
   CONNECTION :'connection_string' 
   PUBLICATION :publication_name 
-  WITH (slot_name = :'slot_name', copy_data = true, create_slot = :create_slot);
+  -- streaming: a multi-GB transaction otherwise reaches the subscriber only at
+  -- commit, and the publisher stays silent past wal_receiver_timeout while it
+  -- spills — the worker is killed and restarts against a still-held slot.
+  WITH (slot_name = :'slot_name', copy_data = true, create_slot = :create_slot, streaming = on);
 SQL
 }
 
